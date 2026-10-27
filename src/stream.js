@@ -11,6 +11,26 @@ export function formatSSE(event, data) {
   return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 }
 
+/** Index of the first text-based tool call prefix in text, or -1. */
+function findToolCallStart(text) {
+  let first = -1;
+  for (const prefix of TOOL_CALL_TEXT_PREFIXES) {
+    const i = text.indexOf(prefix);
+    if (i >= 0 && (first < 0 || i < first)) first = i;
+  }
+  return first;
+}
+
+/** Length of the longest suffix of text that is a proper prefix of a tool call prefix. */
+function partialPrefixLength(text) {
+  const max = Math.max(...TOOL_CALL_TEXT_PREFIXES.map(p => p.length)) - 1;
+  for (let k = Math.min(max, text.length); k > 0; k--) {
+    const suffix = text.slice(-k);
+    if (TOOL_CALL_TEXT_PREFIXES.some(p => p.startsWith(suffix))) return k;
+  }
+  return 0;
+}
+
 export class StreamTranslator {
   constructor(model) {
     this.model = model;
@@ -23,8 +43,7 @@ export class StreamTranslator {
     this._hasTools = false;
     this._usage = null;
     // Text buffering for detecting text-based tool calls (Mistral, Qwen, etc.)
-    this._textBuffer = '';
-    this._bufferingText = true;    // true while deciding if text is tool calls
+    this._textBuffer = '';          // text not yet emitted (possible tool call prefix)
     this._textToolCallMode = false; // true once a tool call prefix is detected
   }
 
@@ -102,8 +121,7 @@ export class StreamTranslator {
 
         if (!this._toolIndices.has(oaiIdx)) {
           // Flush any buffered text before opening tool block
-          if (this._bufferingText && this._textBuffer) {
-            this._bufferingText = false;
+          if (this._textBuffer && !this._textToolCallMode) {
             events.push(...this._flushTextBuffer());
           }
           // Close open text block first
@@ -141,65 +159,38 @@ export class StreamTranslator {
     }
     // --- Text content ---
     else if (delta.content) {
-      // If already detected text-based tool calls, just buffer
-      if (this._textToolCallMode) {
-        this._textBuffer += delta.content;
+      this._textBuffer += delta.content;
+
+      // Once text-based tool calls are detected, buffer the rest for finish()
+      if (this._textToolCallMode) return events;
+
+      // A tool call may start anywhere in the text (models often write a
+      // sentence first), so scan the whole buffer for a known prefix.
+      const hit = findToolCallStart(this._textBuffer);
+      if (hit >= 0) {
+        const rest = this._textBuffer.slice(hit);
+        this._textBuffer = this._textBuffer.slice(0, hit);
+        if (this._textBuffer.trim() || this._textIndex !== null) events.push(...this._flushTextBuffer());
+        this._textBuffer = rest;
+        this._textToolCallMode = true;
         return events;
       }
 
-      // Still deciding: buffer and check for tool call prefixes
-      if (this._bufferingText) {
-        this._textBuffer += delta.content;
-        const trimmed = this._textBuffer.trimStart();
-
-        // Check for known tool call prefixes
-        for (const prefix of TOOL_CALL_TEXT_PREFIXES) {
-          if (trimmed.startsWith(prefix)) {
-            this._textToolCallMode = true;
-            return events;
-          }
-        }
-
-        // First char rules out tool calls — flush immediately
-        const fc = trimmed[0];
-        if (fc && fc !== '[' && fc !== '<') {
-          this._bufferingText = false;
-          events.push(...this._flushTextBuffer());
-          return events;
-        }
-
-        // Enough chars to decide it's not a known prefix
-        if (trimmed.length >= 15) {
-          this._bufferingText = false;
-          events.push(...this._flushTextBuffer());
-          return events;
-        }
-
-        // Still undecided — keep buffering
-        return events;
+      // Stream everything except a tail that could be the start of a prefix.
+      // Leading whitespace is held too, so a tool call after it opens no text block.
+      const keep = partialPrefixLength(this._textBuffer);
+      const tail = this._textBuffer.slice(this._textBuffer.length - keep);
+      const ready = this._textBuffer.slice(0, this._textBuffer.length - keep);
+      if (ready.trim() || (ready && this._textIndex !== null)) {
+        this._textBuffer = ready;
+        events.push(...this._flushTextBuffer());
+        this._textBuffer = tail;
       }
-
-      // Normal text streaming (buffer already flushed)
-      if (this._textIndex === null) {
-        const ci = this._allocIndex();
-        this._textIndex = ci;
-        events.push(formatSSE('content_block_start', {
-          type: 'content_block_start',
-          index: ci,
-          content_block: { type: 'text', text: '' },
-        }));
-      }
-      events.push(formatSSE('content_block_delta', {
-        type: 'content_block_delta',
-        index: this._textIndex,
-        delta: { type: 'text_delta', text: delta.content },
-      }));
     }
     // --- Reasoning / thinking ---
     else if (delta.reasoning) {
       // Flush buffered text if switching to reasoning
-      if (this._bufferingText && this._textBuffer) {
-        this._bufferingText = false;
+      if (this._textBuffer && !this._textToolCallMode) {
         events.push(...this._flushTextBuffer());
         events.push(...this._closeTextBlock());
       }
@@ -226,8 +217,10 @@ export class StreamTranslator {
   finish() {
     const events = [];
 
-    // Handle buffered text (tool-call mode or still undecided at end of stream)
-    if (this._textToolCallMode || (this._bufferingText && this._textBuffer)) {
+    // Handle buffered text-based tool calls
+    if (this._textToolCallMode) {
+      // Close any prose streamed before the tool call
+      events.push(...this._closeTextBlock());
       const { text, toolCalls } = parseTextToolCalls(this._textBuffer);
 
       if (toolCalls.length > 0) {
@@ -293,7 +286,10 @@ export class StreamTranslator {
         }));
       }
     } else {
-      // Normal path — close any open text/thinking block
+      // Normal path — emit any held-back tail, then close the open block
+      if (this._textBuffer.trim() || (this._textBuffer && this._textIndex !== null)) {
+        events.push(...this._flushTextBuffer());
+      }
       events.push(...this._closeTextBlock());
     }
 

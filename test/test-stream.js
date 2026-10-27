@@ -213,37 +213,59 @@ describe('StreamTranslator', () => {
     assert.equal(delta[1].delta.text, 'Hello world');
   });
 
-  it('flushes buffer after 15 chars if no prefix match', () => {
+  it('streams HTML-like text that cannot start a tool call immediately', () => {
     const t = new StreamTranslator('test-model');
-
-    // Send short text starting with < (still undecided, buffered)
     const e1 = parseEvents(t.processChunk(makeChunk({ content: '<h1>Hi' })));
-    const textEvents1 = e1.filter(e => e[0] === 'content_block_delta');
-    assert.equal(textEvents1.length, 0, 'should buffer initially');
-
-    // Send more text to exceed 15 chars — triggers flush
-    const e2 = parseEvents(t.processChunk(makeChunk({ content: ' there world!</h1>' })));
-    const delta = e2.find(e => e[0] === 'content_block_delta');
-    assert.ok(delta, 'should have flushed buffered text');
-    assert.ok(delta[1].delta.text.includes('<h1>Hi there world!</h1>'));
+    const delta = e1.find(e => e[0] === 'content_block_delta');
+    assert.ok(delta, 'should not buffer text that matches no prefix');
+    assert.equal(delta[1].delta.text, '<h1>Hi');
   });
 
-  it('emits buffered text as plain text if no tool calls found at finish', () => {
+  it('holds back a partial prefix and emits it at finish if no tool call follows', () => {
     const t = new StreamTranslator('test-model');
-
-    // Send short text starting with < that doesn't match
-    t.processChunk(makeChunk({ content: '<hi>' }));
-    // Stream ends before 15 chars
+    const e1 = parseEvents(t.processChunk(makeChunk({ content: 'Done <tool' })));
+    assert.equal(e1.find(e => e[0] === 'content_block_delta')[1].delta.text, 'Done ');
 
     const fin = parseEvents(t.finish());
-    const blockStart = fin.find(e => e[0] === 'content_block_start');
-    assert.ok(blockStart);
-    assert.equal(blockStart[1].content_block.type, 'text');
-
-    const delta = fin.find(e => e[0] === 'content_block_delta');
-    assert.equal(delta[1].delta.text, '<hi>');
+    const deltas = fin.filter(e => e[0] === 'content_block_delta');
+    assert.equal(deltas.length, 1);
+    assert.equal(deltas[0][1].delta.text, '<tool');
+    assert.equal(deltas[0][1].index, 0, 'tail goes into the same text block');
 
     const msgDelta = fin.find(e => e[0] === 'message_delta');
     assert.equal(msgDelta[1].delta.stop_reason, 'end_turn');
+  });
+
+  it('detects a text-based tool call after streamed prose', () => {
+    const t = new StreamTranslator('test-model');
+    const events = [];
+    for (const content of [
+      'Let me read that file first.\n',
+      '<tool',
+      '_call>\n<function=Read>\n<parameter=file_path>\n/tmp/note.txt\n</parameter>\n</function>\n</tool_call>',
+    ]) {
+      events.push(...parseEvents(t.processChunk(makeChunk({ content }))));
+    }
+    events.push(...parseEvents(t.finish()));
+
+    const text = events
+      .filter(e => e[0] === 'content_block_delta' && e[1].delta.type === 'text_delta')
+      .map(e => e[1].delta.text).join('');
+    assert.equal(text, 'Let me read that file first.\n');
+
+    const starts = events.filter(e => e[0] === 'content_block_start');
+    assert.deepEqual(starts.map(e => e[1].content_block.type), ['text', 'tool_use']);
+    assert.equal(starts[1][1].content_block.name, 'Read');
+    assert.notEqual(starts[0][1].index, starts[1][1].index);
+
+    const stops = events.filter(e => e[0] === 'content_block_stop').map(e => e[1].index);
+    assert.ok(stops.indexOf(starts[0][1].index) < stops.indexOf(starts[1][1].index),
+      'text block closes before the tool block');
+
+    const args = events.find(e => e[1].delta?.type === 'input_json_delta')[1].delta.partial_json;
+    assert.deepEqual(JSON.parse(args), { file_path: '/tmp/note.txt' });
+
+    const msgDelta = events.find(e => e[0] === 'message_delta');
+    assert.equal(msgDelta[1].delta.stop_reason, 'tool_use');
   });
 });
