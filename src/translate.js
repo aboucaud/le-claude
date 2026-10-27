@@ -312,18 +312,29 @@ export function stripUriFormat(schema) {
 // Request translation: Anthropic -> OpenAI
 // ---------------------------------------------------------------------------
 
+/** Append text to the last message if it is a user message, else push a new one. */
+function appendUserText(messages, text) {
+  const last = messages[messages.length - 1];
+  if (last?.role !== 'user') {
+    messages.push({ role: 'user', content: text });
+  } else if (Array.isArray(last.content)) {
+    last.content.push({ type: 'text', text });
+  } else {
+    last.content = last.content ? `${last.content}\n\n${text}` : text;
+  }
+}
+
 function translateMessages(payload) {
   const messages = [];
 
-  // System messages
+  // System prompt — joined into a single message, since many chat templates
+  // (Qwen, Mistral) only accept one system message, at position 0.
   const system = payload.system;
   if (typeof system === 'string' && system) {
     messages.push({ role: 'system', content: system });
   } else if (Array.isArray(system)) {
-    for (const block of system) {
-      const text = block.text || block.content || '';
-      if (text) messages.push({ role: 'system', content: text });
-    }
+    const text = system.map(block => block.text || block.content || '').filter(Boolean).join('\n\n');
+    if (text) messages.push({ role: 'system', content: text });
   }
 
   // Conversation messages
@@ -431,6 +442,22 @@ function translateMessages(payload) {
       openaiMsg.content = '';
     }
     if (toolCalls.length > 0) openaiMsg.tool_calls = toolCalls;
+
+    // Claude Code can inject system messages mid-conversation (e.g. hook output).
+    // Most chat templates (vLLM, Qwen, Mistral) reject a system message that is
+    // not the first message, so append it to the system prompt if it leads,
+    // otherwise fold it into the conversation as user text.
+    if (role === 'system' && messages.length === 1 && messages[0].role === 'system') {
+      const text = contentParts.filter(p => p.type === 'text').map(p => p.text).join('\n');
+      if (text) messages[0].content += `\n\n${text}`;
+      continue;
+    }
+    if (role === 'system' && messages.length > 0) {
+      const text = contentParts.filter(p => p.type === 'text').map(p => p.text).join('\n');
+      if (text) appendUserText(messages, `<system-reminder>\n${text}\n</system-reminder>`);
+      continue;
+    }
+
     if (contentParts.length > 0 || toolCalls.length > 0 || toolResults.length === 0) {
       messages.push(openaiMsg);
     }

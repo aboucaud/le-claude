@@ -76,13 +76,50 @@ describe('translateRequest', () => {
     assert.equal(result.messages[1].content, 'Hi');
   });
 
-  it('translates system block array', () => {
+  it('joins system block array into a single system message', () => {
     const result = translateRequest({
       system: [{ type: 'text', text: 'Rule 1.' }, { type: 'text', text: 'Rule 2.' }],
       messages: [{ role: 'user', content: 'Hi' }],
     }, 'gpt-4');
-    assert.equal(result.messages[0].content, 'Rule 1.');
-    assert.equal(result.messages[1].content, 'Rule 2.');
+    assert.deepEqual(result.messages.map(m => m.role), ['system', 'user']);
+    assert.equal(result.messages[0].content, 'Rule 1.\n\nRule 2.');
+  });
+
+  it('folds mid-conversation system message into the preceding user message', () => {
+    const result = translateRequest({
+      system: 'You are helpful.',
+      messages: [
+        { role: 'user', content: [{ type: 'text', text: 'Hi' }, { type: 'text', text: 'there' }] },
+        { role: 'system', content: [{ type: 'text', text: 'Hook output' }] },
+      ],
+    }, 'gpt-4');
+    assert.deepEqual(result.messages.map(m => m.role), ['system', 'user']);
+    const parts = result.messages[1].content;
+    assert.equal(parts[parts.length - 1].text, '<system-reminder>\nHook output\n</system-reminder>');
+  });
+
+  it('turns mid-conversation system message after assistant into a user message', () => {
+    const result = translateRequest({
+      messages: [
+        { role: 'user', content: 'Hi' },
+        { role: 'assistant', content: 'Hello' },
+        { role: 'system', content: 'Reminder' },
+      ],
+    }, 'gpt-4');
+    assert.deepEqual(result.messages.map(m => m.role), ['user', 'assistant', 'user']);
+    assert.equal(result.messages[2].content, '<system-reminder>\nReminder\n</system-reminder>');
+  });
+
+  it('merges leading system messages from the messages array into the system prompt', () => {
+    const result = translateRequest({
+      system: 'You are helpful.',
+      messages: [
+        { role: 'system', content: 'Be terse.' },
+        { role: 'user', content: 'Hi' },
+      ],
+    }, 'gpt-4');
+    assert.deepEqual(result.messages.map(m => m.role), ['system', 'user']);
+    assert.equal(result.messages[0].content, 'You are helpful.\n\nBe terse.');
   });
 
   it('translates image blocks', () => {
